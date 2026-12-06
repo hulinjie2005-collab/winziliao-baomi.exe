@@ -45,6 +45,9 @@ from tkinter import (
 )
 from tkinter import ttk
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageTk
+import vault_settings
+import vault_transfers
+import vault_instance
 
 
 APP_NAME = "H保险柜"
@@ -373,7 +376,7 @@ def _hbitmap_to_image(handle) -> Image.Image | None:
         return None
     width = int(bitmap.bmWidth)
     height = int(bitmap.bmHeight)
-    if width <= 0 or height <= 0:
+    if width <= 0 or height <= 0 or width * height > 4_194_304:
         return None
     header = _BITMAPINFOHEADER()
     header.biSize = ctypes.sizeof(_BITMAPINFOHEADER)
@@ -454,7 +457,9 @@ def storage_bucket_dirs() -> list[Path]:
 
 def choose_storage_bucket(exclude: Path | None = None) -> Path:
     excluded = exclude.resolve() if exclude else None
-    choices = [bucket for bucket in storage_bucket_dirs() if bucket.resolve() != excluded]
+    choices = storage_bucket_dirs()
+    if excluded:
+        choices = [bucket for bucket in choices if bucket != excluded]
     if not choices:
         raise RuntimeError("没有可用的保险柜存储目录。")
     bucket = secrets.choice(choices)
@@ -830,8 +835,10 @@ class VaultApp:
         self._thumbnail_jobs: set[tuple[str, int]] = set()
         self._thumbnail_results = queue.Queue()
         self._thumbnail_epoch = 0
+        self._preview_disk_lock = threading.Lock()
         self._open_results = queue.Queue()
         self._open_in_progress = False
+        self._transfer_active = False
         self._thumbnail_pending = queue.Queue()
         self._thumbnail_refresh_scheduled = False
         self._thumbnail_changed_ids = set()
@@ -847,7 +854,8 @@ class VaultApp:
 
         self.ensure_dirs()
         self.load_config()
-        self.theme = normalize_theme(self.config.get("theme", "dark"))
+        self.theme_preference = self.config.get("theme", "dark")
+        self.theme = vault_settings.resolve_theme(self.theme_preference)
         apply_theme_palette(self.theme)
         self._window_icon = ImageTk.PhotoImage(vault_emblem(48, self.theme))
         self.root.iconphoto(True, self._window_icon)
@@ -858,6 +866,7 @@ class VaultApp:
         self.root.after(15000, self.auto_lock_tick)
         self.root.after(150, self.poll_thumbnail_results)
         self.root.after(100, self.poll_open_results)
+        self.root.after(2000, self.poll_system_theme)
 
     def ensure_dirs(self) -> None:
         ensure_decoy_layout()
@@ -896,18 +905,46 @@ class VaultApp:
 
     def load_config(self) -> None:
         if CONFIG_PATH.exists():
-            self.config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if not isinstance(config, dict) or (RECORDS_PATH.exists() and not config.get("initialized")):
+                raise ValueError("配置文件无效，已停止打开，原有资料未被覆盖。")
+            self.config = config
         else:
+            if RECORDS_PATH.exists():
+                raise ValueError("资料清单存在，但找不到保险柜配置。请检查位置或恢复完整备份。")
             self.config = {}
 
     def save_config(self) -> None:
         atomic_write_text(CONFIG_PATH, json.dumps(self.config, ensure_ascii=False, indent=2))
 
-    def set_theme(self, theme: str) -> None:
-        self.theme = normalize_theme(theme)
-        self.config["theme"] = self.theme
+    def set_theme_preference(self, preference: str) -> None:
+        if preference not in ("light", "dark", "system"):
+            return
+        self.theme_preference = preference
+        self.config["theme"] = preference
         self.save_config()
+        self.repaint_theme()
+
+    def repaint_theme(self):
+        self.theme = vault_settings.resolve_theme(self.theme_preference)
         apply_theme_palette(self.theme)
+        self.key_revealed = False
+        self._preview_cache.clear()
+        self._thumbnail_cache.clear()
+        if self.session:
+            self.capture_scroll_position()
+            self.show_main_screen()
+        else:
+            self.show_initial_screen()
+
+    def poll_system_theme(self):
+        try:
+            if (self.theme_preference == "system" and not self._transfer_active
+                    and self.session and self.root.grab_current() is None
+                    and vault_settings.resolve_theme("system") != self.theme):
+                self.repaint_theme()
+        finally:
+            self.root.after(2000, self.poll_system_theme)
 
     def style_title_bar(self):
         if sys.platform != "win32":
@@ -920,11 +957,7 @@ class VaultApp:
             pass
 
     def toggle_theme(self) -> None:
-        self.set_theme("dark" if self.theme == "light" else "light")
-        if self.session:
-            self.show_main_screen()
-        else:
-            self.show_initial_screen()
+        self.set_theme_preference("dark" if self.theme == "light" else "light")
 
     def make_history_entry(self, action: str, file_name: str | None = None, result: str = "成功", detail: str | None = None) -> dict:
         entry = {"time": now_text(), "action": action, "result": result}
@@ -1045,10 +1078,12 @@ class VaultApp:
         self._drop_hwnd = None
 
     def handle_drop_paths(self, paths: list[Path]) -> None:
+        if self._transfer_active or self.root.grab_current():
+            return
         if not self.session:
             messagebox.showwarning(APP_NAME, "请先解锁保险柜，再拖入资料。")
             return
-        self.import_paths(paths)
+        vault_transfers.start_import(self, paths)
 
     def show_initial_screen(self) -> None:
         if not self.config.get("initialized"):
@@ -1168,7 +1203,7 @@ class VaultApp:
 
         self.config = {
             "initialized": True,
-            "theme": self.theme,
+            "theme": self.theme_preference,
             "created_at": now_text(),
             "password_salt": b64(salt),
             "password_wrap": encrypt_bytes(password_key, master_key, "wrap-master"),
@@ -1320,9 +1355,16 @@ class VaultApp:
         self.selected_id = None
         self.checked_ids.clear()
         self._thumbnail_epoch += 1
+        self.current_category = "全部文件"
+        self._icon_rows = {}
+        self._grid_items = {}
+        self._list_records = self._grid_records = []
+        self.history = []
+        self._row_signatures = {}
         self._thumbnail_jobs.clear()
         self._preview_cache.clear()
         self._thumbnail_cache.clear()
+        self._thumbnail_changed_ids.clear()
         self._tree_images.clear()
         self.key_revealed = False
         body = self.vault_front("已上锁")
@@ -1386,7 +1428,9 @@ class VaultApp:
                 status.pack(before=submit_button, anchor="w", pady=(4, 0))
                 return
             self.session = session
-            self.load_records()
+            if self.load_records() is False:
+                self.session = None
+                return
             self.history.extend(self.pending_history)
             self.pending_history.clear()
             self.add_history("解锁", result="成功", detail=session.unlock_method)
@@ -1401,10 +1445,13 @@ class VaultApp:
         switch.pack(anchor="center")
         secret.focus_set()
 
-    def load_records(self) -> None:
+    def load_records(self) -> bool:
         if not self.session or not RECORDS_PATH.exists():
             self.records = []
-            return
+            if self.session and self.config.get("initialized"):
+                messagebox.showerror(APP_NAME, "未找到文件清单。请检查数据目录或恢复备份，本次不会写入新的清单。")
+                return False
+            return True
         try:
             box = json.loads(RECORDS_PATH.read_text(encoding="utf-8"))
             plain = decrypt_bytes(self.session.master_key, box, "records")
@@ -1417,10 +1464,12 @@ class VaultApp:
                 self.history = payload.get("history", [])
             if reconcile_record_locations(self.records):
                 self.save_records()
+            return True
         except Exception:
             messagebox.showerror(APP_NAME, "打开记录失败，数据可能损坏。")
             self.records = []
             self.history = []
+            return False
 
     def save_records(self) -> None:
         if not self.session:
@@ -1435,6 +1484,8 @@ class VaultApp:
             self.show_locked_screen()
             return
         self.clear()
+        self.theme = vault_settings.resolve_theme(self.theme_preference)
+        apply_theme_palette(self.theme)
         self.root.after_idle(self.style_title_bar)
         self.root.configure(bg=APP_BG)
         self.configure_file_table_style()
@@ -1457,55 +1508,33 @@ class VaultApp:
         RoundedButton(top, text="立即上锁", icon="\ue72e", width=112, height=34, radius=8,
                       bg=primary_bg, fg=primary_fg, activebackground=primary_hover, command=self.lock_now
                       ).pack(side=RIGHT, padx=(8, 14))
-        key_row = Frame(top, bg=SURFACE_SOFT, highlightbackground=BORDER, highlightthickness=1)
-        key_row.pack(side=RIGHT, padx=8)
-        Label(key_row, text="一次性密钥", fg=MUTED, bg=SURFACE_SOFT,
-              font=("Microsoft YaHei UI", 9)).pack(side=LEFT, padx=(8, 0))
-        self.key_value_label = Label(key_row, width=21, anchor="w", fg=TEXT, bg=SURFACE_SOFT,
-                                     font=("Consolas", 10), padx=8)
-        self.key_value_label.pack(side=LEFT)
-        self.key_toggle_button = RoundedButton(
-            key_row, icon="\ue7b3", tooltip="显示或隐藏一次性密钥", width=32, height=32, radius=6,
-            bg=SURFACE_SOFT, fg=TEXT, activebackground=NEUTRAL_HOVER, command=self.toggle_key_visibility,
-        )
-        self.key_toggle_button.pack(side=LEFT)
-        RoundedButton(key_row, icon="\ue8c8", tooltip="复制一次性密钥", width=32, height=32, radius=6,
-                      bg=SURFACE_SOFT, fg=TEXT, activebackground=NEUTRAL_HOVER,
-                      command=self.copy_current_key).pack(side=LEFT, padx=(0, 3))
-        self.key_hint_label = Label(top, text="", fg=TEAL_DARK, bg=SURFACE, font=("Microsoft YaHei UI", 8))
-        self.key_hint_label.pack(side=RIGHT)
-        if self.session.unlock_method == "主密码":
-            RoundedButton(top, icon="\ue72c", tooltip="生成新密钥", width=34, height=34, radius=8,
-                          bg=SURFACE, fg=MUTED, activebackground=NEUTRAL_HOVER,
-                          command=self.generate_new_one_time_key).pack(side=RIGHT, padx=4)
-        self.update_key_display()
 
         body = Frame(shell, bg=BORDER)
         body.pack(fill=BOTH, expand=True, pady=(1, 0))
         self.build_sidebar(body)
         self.build_detail_drawer(body)
-        center = Frame(body, bg=APP_BG)
-        center.pack(side=LEFT, fill=BOTH, expand=True)
-
-        if self.current_category == "历史记录":
-            self.render_history_page(center)
-            if self.detail_visible:
-                self.render_history_detail()
-            return
+        self.center = Frame(body, bg=APP_BG)
+        self.center.pack(side=LEFT, fill=BOTH, expand=True)
+        center = self.files_page = Frame(self.center, bg=APP_BG)
+        self.extra_page = None
+        self.file_tree = self.icon_canvas = None
+        self._rendered_view = None
 
         toolbar = Frame(center, bg=APP_BG)
         toolbar.pack(fill=X, padx=14, pady=(12, 8))
-        Label(toolbar, text=self.current_category, fg=TEXT, bg=APP_BG,
-              font=("Microsoft YaHei UI", 14, "bold")).pack(side=LEFT, padx=(0, 12))
+        self.category_title = Label(toolbar, text=self.current_category, fg=TEXT, bg=APP_BG,
+                                    font=("Microsoft YaHei UI", 14, "bold"))
+        self.category_title.pack(side=LEFT, padx=(0, 12))
         RoundedButton(toolbar, text="导入文件", icon="\ue898", width=99, height=34, radius=8,
                       bg=primary_bg, fg=primary_fg, activebackground=primary_hover, command=self.import_files
                       ).pack(side=RIGHT, padx=(8, 0))
         view_group = Frame(toolbar, bg=SURFACE_SOFT)
         view_group.pack(side=RIGHT, padx=(8, 0))
-        RoundedButton(view_group, icon="\ue8fd", tooltip="列表", width=34, height=34, radius=7,
+        self.list_toggle = RoundedButton(view_group, icon="\ue8fd", tooltip="列表", width=34, height=34, radius=7,
                       bg=TEAL_SOFT if self.view_mode == "列表" else SURFACE_SOFT,
                       fg=TEAL_DARK if self.view_mode == "列表" else MUTED, activebackground=ACCENT_HOVER,
-                      command=lambda: self.set_view_mode("列表")).pack(side=LEFT)
+                      command=lambda: self.set_view_mode("列表"))
+        self.list_toggle.pack(side=LEFT)
         grid_toggle = RoundedButton(
             view_group, icon="\ue80a", tooltip="图标视图和尺寸", width=34, height=34, radius=7,
             bg=TEAL_SOFT if self.view_mode != "列表" else SURFACE_SOFT,
@@ -1513,6 +1542,7 @@ class VaultApp:
             command=lambda: self.show_view_menu(grid_toggle),
         )
         grid_toggle.pack(side=LEFT)
+        self.grid_toggle = grid_toggle
         self.build_file_search(toolbar)
 
         footer = Frame(center, bg=APP_BG)
@@ -1525,21 +1555,57 @@ class VaultApp:
         self.count_label = Label(footer_status, text="", fg=MUTED, bg=APP_BG,
                                  font=("Microsoft YaHei UI", 8))
         self.count_label.pack(side=LEFT)
-        if self.view_mode != "列表":
-            RoundedButton(footer_status, text="全选 / 取消", width=90, height=24, radius=6,
-                          bg=SURFACE_SOFT, fg=TEXT, activebackground=NEUTRAL_HOVER,
-                          command=self.toggle_check_all_visible).pack(side=RIGHT)
+        self.select_all_button = RoundedButton(footer_status, text="全选 / 取消", width=90, height=24, radius=6,
+                                              bg=SURFACE_SOFT, fg=TEXT, activebackground=NEUTRAL_HOVER,
+                                              command=self.toggle_check_all_visible)
         self.file_view_host = Frame(center, bg=APP_BG)
         self.file_view_host.pack(fill=BOTH, expand=True, padx=14)
         self.batch_bar = Frame(center, bg=TEAL_SOFT)
         self.batch_label = Label(self.batch_bar, bg=TEAL_SOFT, fg=TEXT, font=("Microsoft YaHei UI", 9))
         self.batch_label.pack(side=LEFT, padx=8)
-        recycling = self.current_category == "回收站"
-        for label, cmd in (("恢复" if recycling else "导出", self.restore_selected if recycling else self.export_selected),
-                           ("永久删除" if recycling else "移到回收站", self.delete_selected)):
-            RoundedButton(self.batch_bar, text=label, width=88, height=28, radius=5, bg=TEAL_SOFT, fg=TEXT,
-                          activebackground=ACCENT_HOVER, command=cmd).pack(side=RIGHT, padx=2)
-        self.refresh_list()
+        self.batch_buttons = []
+        for _ in range(2):
+            button = RoundedButton(self.batch_bar, width=88, height=28, radius=5, bg=TEAL_SOFT, fg=TEXT,
+                                   activebackground=ACCENT_HOVER)
+            button.pack(side=RIGHT, padx=2)
+            self.batch_buttons.append(button)
+        self.display_page()
+
+    def display_page(self):
+        category = self.current_category
+        if self.extra_page is not None:
+            self.extra_page.destroy()
+            self.extra_page = None
+        for name, button in self.category_buttons.items():
+            active = name == category
+            button.fill = TEAL_SOFT if active else SURFACE
+            button.fg = TEAL_DARK if active else TEXT
+            button.redraw()
+        if category == "设置":
+            self.detail_panel.pack_forget()
+        elif not self.detail_panel.winfo_manager():
+            self.detail_panel.pack(before=self.center, side=RIGHT, fill=Y, padx=(1, 0))
+        if category in ("历史记录", "设置"):
+            self.files_page.pack_forget()
+            self.extra_page = Frame(self.center, bg=APP_BG)
+            self.extra_page.pack(fill=BOTH, expand=True)
+            if category == "设置":
+                self.key_revealed = False
+                vault_settings.render_settings(self, self.extra_page)
+            else:
+                self.render_history_page(self.extra_page)
+                if self.detail_visible:
+                    self.render_history_detail()
+            return
+        self.files_page.pack(fill=BOTH, expand=True)
+        self.category_title.configure(text=category)
+        recycling = category == "回收站"
+        for b, (text, cmd) in zip(self.batch_buttons, (
+                ("恢复", self.restore_selected) if recycling else ("导出", self.export_selected),
+                ("永久删除" if recycling else "移到回收站", self.delete_selected))):
+            b.command = cmd
+            b.set_text(text)
+        self.refresh_list(preserve=False)
 
     def build_file_search(self, master: Frame) -> None:
         search = Frame(master, bg=SURFACE_SOFT, highlightbackground=BORDER, highlightthickness=1)
@@ -1678,11 +1744,13 @@ class VaultApp:
             button.pack(fill=X, padx=7, pady=2)
             self.category_buttons[label] = button
 
-        theme_button = RoundedButton(sidebar, rail=True, text="深色模式" if self.theme == "dark" else "浅色模式",
-                                     icon="\ue708" if self.theme == "dark" else "\ue706",
-                                     tooltip="切换明暗主题", height=34, radius=7, bg=SURFACE, fg=MUTED,
-                                     activebackground=NEUTRAL_HOVER, command=self.toggle_theme)
-        theme_button.pack(side="bottom", fill=X, padx=7, pady=13)
+        active = self.current_category == "设置"
+        button = RoundedButton(sidebar, rail=True, text="设置", icon="\ue713", tooltip="设置",
+                               height=34, radius=7, bg=TEAL_SOFT if active else SURFACE,
+                               fg=TEAL_DARK if active else TEXT, activebackground=NEUTRAL_HOVER,
+                               command=lambda: self.set_category("设置"))
+        button.pack(side="bottom", fill=X, padx=7, pady=13)
+        self.category_buttons["设置"] = button
 
     def build_detail_drawer(self, master: Frame) -> None:
         self.detail_panel = panel = Frame(master, bg=SURFACE, width=286 if self.detail_visible else 34)
@@ -1711,16 +1779,21 @@ class VaultApp:
         canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window, width=event.width))
 
     def set_category(self, category: str) -> None:
+        if category == self.current_category or self._transfer_active:
+            return
         self.capture_scroll_position()
         self.current_category = category
         self.selected_id = None
         self.checked_ids.clear()
-        self.show_main_screen()
+        self.key_revealed = False
+        self.display_page()
 
     def set_view_mode(self, mode: str) -> None:
+        if mode == self.view_mode:
+            return
         self.capture_scroll_position()
         self.view_mode = mode
-        self.show_main_screen()
+        self.refresh_list(preserve=False)
 
     def visible_records(self) -> list[dict]:
         if self.current_category == "历史记录":
@@ -1774,7 +1847,7 @@ class VaultApp:
 
     def set_history_filter(self, action: str) -> None:
         self.history_filter = action
-        self.show_main_screen()
+        self.display_page()
 
     def render_history_detail(self) -> None:
         for child in self.detail_body.winfo_children():
@@ -1800,6 +1873,8 @@ class VaultApp:
         return self.scroll_positions.get(self.scroll_position_key(), 0.0)
 
     def capture_scroll_position(self) -> None:
+        if self.current_category in ("历史记录", "设置"):
+            return
         widget = None
         try:
             if getattr(self, "file_tree", None) is not None and self.file_tree.winfo_exists():
@@ -1843,23 +1918,33 @@ class VaultApp:
         os.link(source, target)
         return target
 
-    def load_record_preview_image(self, rec: dict, size: int | tuple[int, int]) -> Image.Image | None:
+    def load_record_preview_image(self, rec: dict, size: int | tuple[int, int], epoch=None) -> Image.Image | None:
         bounds = (size, size) if isinstance(size, int) else size
         category = record_category(rec)
         try:
             if category == "图片":
                 if not self.session:
                     return None
-                box = json.loads(record_storage_path(rec).read_text(encoding="utf-8"))
+                path = record_storage_path(rec, search=False)
+                if path.stat().st_size > 32 * 1024 * 1024:
+                    return None
+                box = json.loads(path.read_text(encoding="utf-8"))
                 data = decrypt_bytes(self.session.master_key, box, f"file:{rec['id']}")
                 try:
                     with Image.open(io.BytesIO(data)) as source:
+                        if source.width * source.height > 48_000_000:
+                            return None
+                        source.draft("RGB", bounds)
+                        source.thumbnail(bounds, Image.Resampling.LANCZOS)
                         image = ImageOps.exif_transpose(source).convert("RGB")
                 except Exception:
                     folder = TEMP_PATH / "thumbnails" / rec["id"]
-                    folder.mkdir(parents=True, exist_ok=True)
                     source_path = folder / rec["name"]
-                    source_path.write_bytes(data)
+                    with getattr(self, "_preview_disk_lock", None) or threading.Lock():
+                        if epoch is not None and (self._thumbnail_epoch != epoch or not self.session):
+                            return None
+                        folder.mkdir(parents=True, exist_ok=True)
+                        source_path.write_bytes(data)
                     image = windows_shell_thumbnail(source_path, max(*bounds, 96))
                     if image is None:
                         return None
@@ -1879,6 +1964,15 @@ class VaultApp:
         key = (rec["id"], size)
         image = self._preview_cache.get(key)
         if image is not None:
+            return image
+        if len(self._preview_cache) >= 768:
+            self._preview_cache.pop(next(iter(self._preview_cache)))
+        if record_category(rec) == "图片" and self.session:
+            image = self.fallback_preview_image(rec, size)
+            self._preview_cache[key] = image
+            if key not in self._thumbnail_jobs:
+                self._thumbnail_jobs.add(key)
+                self._thumbnail_pending.put((self._thumbnail_epoch, key, dict(rec), size))
             return image
         if record_category(rec) == "视频" and rec.get("storage") == "raw-video":
             image = self.fallback_preview_image(rec, size)
@@ -1907,7 +2001,9 @@ class VaultApp:
             epoch, key, source, size = self._thumbnail_pending.get()
             image = None
             try:
-                if epoch == self._thumbnail_epoch:
+                if epoch == self._thumbnail_epoch and isinstance(source, dict):
+                    image = self.load_record_preview_image(source, size, epoch)
+                elif epoch == self._thumbnail_epoch:
                     bounds = (size, size) if isinstance(size, int) else size
                     image = windows_shell_thumbnail(source, max(*bounds, 96))
                     if image is not None:
@@ -1920,7 +2016,7 @@ class VaultApp:
 
     def poll_thumbnail_results(self) -> None:
         changed = False
-        while True:
+        for _ in range(48):
             try:
                 epoch, key, image = self._thumbnail_results.get_nowait()
             except queue.Empty:
@@ -1929,6 +2025,8 @@ class VaultApp:
                 continue
             self._thumbnail_jobs.discard(key)
             if image is not None and self.session:
+                if key not in self._preview_cache and len(self._preview_cache) >= 768:
+                    self._preview_cache.pop(next(iter(self._preview_cache)))
                 self._preview_cache[key] = image
                 self._thumbnail_cache.pop(key, None)
                 self._thumbnail_changed_ids.add(key[0])
@@ -1944,7 +2042,7 @@ class VaultApp:
     def refresh_thumbnail_view(self) -> None:
         self._thumbnail_refresh_scheduled = False
         try:
-            if self.session and self.current_category != "历史记录" and self.file_view_host.winfo_exists():
+            if self.session and self.current_category not in ("历史记录", "设置") and self.file_view_host.winfo_exists():
                 changed_ids = self._thumbnail_changed_ids
                 self._thumbnail_changed_ids = set()
                 tree = getattr(self, "file_tree", None)
@@ -1957,7 +2055,14 @@ class VaultApp:
                     if self.selected_id in changed_ids:
                         self.render_detail()
                 else:
-                    self.refresh_list()
+                    for rid in changed_ids:
+                        row = self._icon_rows.get(rid)
+                        if row:
+                            icon, rec, size = row
+                            icon.photo = self.record_photo(rec, size)
+                            icon.itemconfigure("all", image=icon.photo)
+                    if self.selected_id in changed_ids:
+                        self.render_detail()
         except Exception:
             pass
 
@@ -1984,6 +2089,8 @@ class VaultApp:
         if photo is None:
             image = self.preview_image_for_ui(rec, size)
             photo = ImageTk.PhotoImage(image)
+            if len(self._thumbnail_cache) >= 512:
+                self._thumbnail_cache.pop(next(iter(self._thumbnail_cache)))
             self._thumbnail_cache[key] = photo
         return photo
 
@@ -2024,12 +2131,27 @@ class VaultApp:
     def action_records(self) -> list[dict]:
         return resolve_action_records(self.visible_records(), self.checked_ids, self.selected_id)
 
-    def refresh_list(self) -> None:
-        if not hasattr(self, "file_view_host") or not self.file_view_host.winfo_exists():
+    def refresh_list(self, preserve=True) -> None:
+        if (self.current_category in ("设置", "历史记录")
+                or not hasattr(self, "file_view_host") or not self.file_view_host.winfo_exists()):
             return
-        self.capture_scroll_position()
-        for child in self.file_view_host.winfo_children():
-            child.destroy()
+        if preserve:
+            self.capture_scroll_position()
+        if self._rendered_view != self.view_mode:
+            for child in self.file_view_host.winfo_children():
+                child.destroy()
+            self.file_tree = self.icon_canvas = None
+            self._icon_rows = {}
+            self._row_signatures = {}
+            self._rendered_view = self.view_mode
+        for btn, active in ((self.list_toggle, self.view_mode == "列表"), (self.grid_toggle, self.view_mode != "列表")):
+            btn.fill = TEAL_SOFT if active else SURFACE_SOFT
+            btn.fg = TEAL_DARK if active else MUTED
+            btn.redraw()
+        if self.view_mode == "列表":
+            self.select_all_button.pack_forget()
+        else:
+            self.select_all_button.pack(side=RIGHT)
         visible = self.visible_records()
         visible_ids = {rec["id"] for rec in visible}
         self.checked_ids.intersection_update(visible_ids)
@@ -2091,53 +2213,87 @@ class VaultApp:
     def render_list_view(self, records: list[dict]) -> None:
         self.icon_canvas = None
         columns = ("name", "type", "imported", "last_open", "count")
-        tree = ttk.Treeview(self.file_view_host, columns=columns, displaycolumns=("name", "type", "imported"),
-                            show="tree headings", style="Vault.Treeview", selectmode="browse")
-        visible_ids = {rec["id"] for rec in records}
-        all_checked = bool(visible_ids) and visible_ids.issubset(self.checked_ids)
-        tree.heading("#0", text="☑ 全选" if all_checked else "☐ 全选", command=self.toggle_check_all_visible, anchor="w")
-        tree.column("#0", width=104, minwidth=104, stretch=False, anchor="w")
-        headings = {
-            "name": "文件名称",
-            "type": "文件类型",
-            "imported": "拖入时间",
-            "last_open": "最近打开",
-            "count": "打开次数",
-        }
-        widths = {"name": 230, "type": 74, "imported": 150, "last_open": 142, "count": 70}
-        for column in columns:
-            tree.heading(column, text=headings[column], anchor="w")
-            tree.column(column, width=widths[column], minwidth=60, anchor="w", stretch=column == "name")
-        scrollbar = ttk.Scrollbar(self.file_view_host, style="Vault.Vertical.TScrollbar", command=tree.yview)
-        tree.configure(yscrollcommand=scrollbar.set)
-        tree.pack(side=LEFT, fill=BOTH, expand=True)
-        scrollbar.pack(side=RIGHT, fill=Y)
-        self._tree_images = {}
-        for rec in records:
-            photo = self.list_lead_photo(rec, rec["id"] in self.checked_ids)
-            self._tree_images[rec["id"]] = photo
-            tree.insert(
-                "",
-                END,
-                iid=rec["id"],
-                text="",
-                image=photo,
-                values=(
-                    rec["name"],
-                    rec.get("file_type", "-"),
-                    rec.get("imported_at", "-"),
-                    rec.get("last_opened_at") or "-",
-                    rec.get("open_count", 0),
-                ),
-            )
-        if self.selected_id and tree.exists(self.selected_id):
+        tree = self.file_tree
+        if tree is None:
+            tree = self.file_tree = ttk.Treeview(self.file_view_host, columns=columns,
+                    displaycolumns=("name", "type", "imported"), show="tree headings",
+                    style="Vault.Treeview", selectmode="browse")
+            tree.column("#0", width=104, minwidth=104, stretch=False, anchor="w")
+            for col, title, width in zip(columns, ("文件名称","文件类型","拖入时间","最近打开","打开次数"),
+                                         (230,74,150,142,70)):
+                tree.heading(col, text=title, anchor="w")
+                tree.column(col, width=width, minwidth=60, anchor="w", stretch=col == "name")
+            scrollbar = ttk.Scrollbar(self.file_view_host, style="Vault.Vertical.TScrollbar", command=tree.yview)
+            pending = [None]
+            def paint_visible():
+                pending[0] = None
+                if not tree.winfo_exists() or self.current_category in ("历史记录", "设置"):
+                    return
+                records = self._list_records
+                low, high = tree.yview()
+                start = max(0, int(low*len(records))-1)
+                end = min(len(records), int(high*len(records))+2)
+                if not tree.winfo_ismapped() or end-start > max(16, tree.winfo_height()//40+10):
+                    return
+                visible = set()
+                for rec in records[start:end]:
+                    rid = rec["id"]
+                    visible.add(rid)
+                    if rid not in self._tree_images and tree.exists(rid):
+                        photo = self.list_lead_photo(rec, rid in self.checked_ids)
+                        self._tree_images[rid] = photo
+                        tree.item(rid, image=photo)
+                for rid in self._tree_images.keys() - visible:
+                    if tree.exists(rid):
+                        tree.item(rid, image="")
+                    self._tree_images.pop(rid, None)
+            def schedule(*fractions):
+                if fractions:
+                    scrollbar.set(*fractions)
+                if pending[0] is None:
+                    pending[0] = tree.after_idle(paint_visible)
+            self._queue_list_paint = schedule
+            tree.configure(yscrollcommand=schedule)
+            tree.bind("<Configure>", lambda _e: schedule())
+            tree.bind("<Destroy>", lambda _e: tree.after_cancel(pending[0]) if pending[0] else None)
+            tree.pack(side=LEFT, fill=BOTH, expand=True)
+            scrollbar.pack(side=RIGHT, fill=Y)
+            tree.bind("<<TreeviewSelect>>", self.on_tree_select)
+            tree.bind("<Button-1>", self.on_tree_click, add="+")
+            tree.bind("<Double-Button-1>", lambda _event: self.open_selected())
+            tree.bind("<Button-3>", self.on_tree_right_click)
+            self._tree_images = {}
+            self._row_signatures = {}
+
+        visible = {r["id"] for r in records}
+        self._list_records = records
+        old = tree.get_children()
+        removed = set(old) - visible
+        if removed:
+            tree.delete(*removed)
+        for rid in removed:
+            self._row_signatures.pop(rid, None)
+            self._tree_images.pop(rid, None)
+        tree.heading("#0", text="☑ 全选" if visible and visible <= self.checked_ids else "☐ 全选",
+                     command=self.toggle_check_all_visible, anchor="w")
+        for index, rec in enumerate(records):
+            rid = rec["id"]
+            values = (rec["name"], rec.get("file_type","-"), rec.get("imported_at","-"),
+                      rec.get("last_opened_at") or "-", rec.get("open_count", 0))
+            state = (values, rid in self.checked_ids, rid == self.selected_id)
+            prior = self._row_signatures.get(rid)
+            if prior == state:
+                continue
+            if prior is None:
+                tree.insert("", index, iid=rid, values=values)
+            else:
+                self._tree_images.pop(rid, None)
+                tree.item(rid, values=values)
+            self._row_signatures[rid] = state
+        self._queue_list_paint()
+        if self.selected_id and tree.exists(self.selected_id) and tree.selection() != (self.selected_id,):
             tree.selection_set(self.selected_id)
             tree.focus(self.selected_id)
-        tree.bind("<<TreeviewSelect>>", self.on_tree_select)
-        tree.bind("<Button-1>", self.on_tree_click, add="+")
-        tree.bind("<Double-Button-1>", lambda _event: self.open_selected())
-        tree.bind("<Button-3>", self.on_tree_right_click)
-        self.file_tree = tree
 
     def bind_record_widget(self, widget, record_id: str) -> None:
         widget.bind("<Button-1>", lambda _event, rid=record_id: self.select_record_by_id(rid))
@@ -2146,58 +2302,77 @@ class VaultApp:
 
     def render_icon_view(self, records: list[dict]) -> None:
         self.file_tree = None
-        canvas = Canvas(self.file_view_host, bg=SURFACE, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(self.file_view_host, style="Vault.Vertical.TScrollbar", command=canvas.yview)
-        canvas.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side=RIGHT, fill=Y)
-        canvas.pack(side=LEFT, fill=BOTH, expand=True)
-        inner = Frame(canvas, bg=SURFACE)
-        window_id = canvas.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window_id, width=event.width))
+        self._grid_records = records
+        specs = {"小图标": (40, 88, 3), "中图标": (58, 128, 3), "大图标": (82, 166, 2)}
+        size, height, cols = specs[self.view_mode]
+        canvas = self.icon_canvas
+        if canvas is None:
+            canvas = self.icon_canvas = Canvas(self.file_view_host, bg=APP_BG, highlightthickness=0)
+            bar = ttk.Scrollbar(self.file_view_host, style="Vault.Vertical.TScrollbar", command=canvas.yview)
+            bar.pack(side=RIGHT, fill=Y)
+            canvas.pack(fill=BOTH, expand=True)
+            self._grid_items = {}
+            pending = [None]
 
-        specs = {
-            "小图标": (40, 170, 76, 3),
-            "中图标": (58, 190, 112, 3),
-            "大图标": (82, 228, 158, 2),
-        }
-        icon_size, tile_width, tile_height, columns = specs[self.view_mode]
-        for index, rec in enumerate(records):
-            selected = rec["id"] == self.selected_id
-            tile = Frame(
-                inner,
-                bg=TEAL_SOFT if selected else SURFACE_SOFT,
-                width=tile_width,
-                height=tile_height,
-                highlightbackground=TEAL if selected else BORDER,
-                highlightthickness=1,
-                cursor="hand2",
-            )
-            tile.grid(row=index // columns, column=index % columns, padx=6, pady=6, sticky="nsew")
-            tile.grid_propagate(False)
-            icon = self.record_icon(tile, rec, icon_size, TEAL_SOFT if selected else SURFACE_SOFT)
-            icon.pack(side=LEFT if self.view_mode == "小图标" else "top", padx=10, pady=8)
-            checkbox = CheckBox(
-                tile,
-                rec["id"] in self.checked_ids,
-                lambda rid=rec["id"]: self.toggle_checked(rid),
-                bg=TEAL_SOFT if selected else SURFACE_SOFT,
-            )
-            checkbox.place(x=7, y=7)
-            labels = Frame(tile, bg=TEAL_SOFT if selected else SURFACE_SOFT, cursor="hand2")
-            labels.pack(side=LEFT if self.view_mode == "小图标" else "top", fill=X, expand=True, padx=8, pady=(2, 8))
-            name = Label(labels, text=rec["name"], fg=TEXT, bg=labels.cget("bg"), font=("Microsoft YaHei UI", 9, "bold"), anchor="w", wraplength=tile_width - 24, cursor="hand2")
-            name.pack(fill=X)
-            meta = Label(labels, text=f"{rec.get('file_type', '-')} · {format_size(rec.get('size'))}", fg=MUTED, bg=labels.cget("bg"), font=("Microsoft YaHei UI", 8), anchor="w", cursor="hand2")
-            meta.pack(fill=X, pady=(3, 0))
-            for widget in (tile, icon, labels, name, meta):
-                self.bind_record_widget(widget, rec["id"])
-        for column in range(columns):
-            inner.grid_columnconfigure(column, weight=1)
+            def defer(*fractions):
+                if fractions:
+                    bar.set(*fractions)
+                if pending[0] is None:
+                    pending[0] = canvas.after_idle(paint)
 
-        if not records:
-            Label(inner, text="这里还没有资料", fg=MUTED, bg=SURFACE, font=("Microsoft YaHei UI", 11)).pack(pady=80)
-        self.icon_canvas = canvas
+            def paint():
+                pending[0] = None
+                if self.icon_canvas is canvas and canvas.winfo_exists():
+                    self.paint_grid(canvas, size, height, cols)
+            def wheel(event):
+                canvas.yview_scroll(-int(event.delta / 120) or (-1 if event.delta > 0 else 1), "units")
+                return "break"
+            canvas.configure(yscrollcommand=defer, yscrollincrement=32)
+            canvas.bind("<MouseWheel>", wheel)
+            canvas.bind("<Configure>", lambda _event: defer())
+            canvas.bind("<Destroy>", lambda _e: canvas.after_cancel(pending[0]) if pending[0] else None)
+        canvas.configure(scrollregion=(0, 0, 1, ((len(records)+cols-1)//cols)*height))
+        self.paint_grid(canvas, size, height, cols)
+
+    def paint_grid(self, canvas, size, height, cols):
+        records = self._grid_records
+        first = max(0, int(canvas.canvasy(0)//height)-1)*cols
+        end = min(len(records), (max(0, int(canvas.canvasy(canvas.winfo_height())//height))+2)*cols)
+        width = max(40, canvas.winfo_width() // cols)
+        visible = set()
+        for i in range(first, end):
+            rec = records[i]
+            rid = rec["id"]
+            selected, checked = rid == self.selected_id, rid in self.checked_ids
+            signature = (i, width, selected, checked, rec["name"], rec.get("size"))
+            visible.add(rid)
+            old = self._grid_items.get(rid)
+            if old and old[0] == signature:
+                continue
+            if old:
+                canvas.delete(old[1])
+                old[2].destroy()
+            bg = TEAL_SOFT if selected else SURFACE_SOFT
+            tile = Frame(canvas, bg=bg, highlightthickness=1, highlightbackground=TEAL if selected else BORDER)
+            window = canvas.create_window(i%cols*width+4, i//cols*height+3, anchor="nw",
+                                          width=max(10,width-8), height=height-6, window=tile)
+            self._grid_items[rid] = (signature, window, tile)
+            icon = self.record_icon(tile, rec, size, bg)
+            self._icon_rows[rid] = (icon, rec, size)
+            icon.pack(pady=(3,0))
+            label = Label(tile, text=rec["name"], bg=bg, fg=TEXT, font=("Microsoft YaHei UI", 9), wraplength=max(60,width-22))
+            label.pack()
+            cb = CheckBox(tile, checked, lambda value=rid: self.toggle_checked(value), bg=bg)
+            cb.place(x=4,y=4)
+            for widget in (tile, icon, label):
+                self.bind_record_widget(widget, rid)
+            for widget in (tile, icon, label, cb):
+                widget.bind("<MouseWheel>", lambda e: canvas.event_generate("<MouseWheel>", delta=e.delta))
+        for rid in self._grid_items.keys() - visible:
+            _, window, tile = self._grid_items.pop(rid)
+            canvas.delete(window)
+            tile.destroy()
+            self._icon_rows.pop(rid, None)
 
     def on_tree_click(self, event) -> str | None:
         if self.file_tree.identify_region(event.x, event.y) == "tree":
@@ -2271,6 +2446,8 @@ class VaultApp:
         self.render_detail()
 
     def render_detail(self) -> None:
+        if self.current_category in ("设置", "历史记录"):
+            return
         if not getattr(self, "detail_visible", True) or not hasattr(self, "detail_body"):
             return
         if self.current_category == "历史记录":
@@ -2650,12 +2827,12 @@ class VaultApp:
     def import_files(self) -> None:
         paths = filedialog.askopenfilenames(title=f"选择要放入{APP_NAME}的文件")
         if paths:
-            self.import_paths([Path(raw) for raw in paths])
+            vault_transfers.start_import(self, [Path(raw) for raw in paths])
 
     def import_folder(self) -> None:
         raw = filedialog.askdirectory(title=f"选择要放入{APP_NAME}的文件夹")
         if raw:
-            self.import_paths([Path(raw)])
+            vault_transfers.start_import(self, [Path(raw)])
 
     def import_paths(self, paths, notify: bool = True) -> int:
         if not self.session:
@@ -2978,14 +3155,7 @@ class VaultApp:
         folder = filedialog.askdirectory(title=f"选择 {len(records)} 项资料的导出位置")
         if not folder:
             return
-        try:
-            exported = self.export_records_to(records, Path(folder))
-            self.checked_ids.difference_update(rec["id"] for rec in records if rec not in self.records)
-            self.selected_id = None
-            self.refresh_list()
-            messagebox.showinfo(APP_NAME, f"已导出 {exported} 项资料。")
-        except Exception as exc:
-            messagebox.showerror(APP_NAME, f"导出失败：{exc}")
+        vault_transfers.start_export(self, records, Path(folder))
 
     def delete_selected(self) -> None:
         records = self.action_records()
@@ -3038,6 +3208,13 @@ class VaultApp:
         self.update_key_display()
 
     def cleanup_temp(self, strict: bool = False) -> list[Path]:
+        with getattr(self, "_preview_disk_lock", None) or threading.Lock():
+            self._thumbnail_epoch = getattr(self, "_thumbnail_epoch", 0) + 1
+            if hasattr(self, "_thumbnail_jobs"):
+                self._thumbnail_jobs.clear()
+            return self._cleanup_temp_files(strict)
+
+    def _cleanup_temp_files(self, strict: bool) -> list[Path]:
         failures: list[Path] = []
         if TEMP_PATH.exists():
             for item in TEMP_PATH.iterdir():
@@ -3054,6 +3231,9 @@ class VaultApp:
         return failures
 
     def lock_now(self) -> bool:
+        if getattr(self, "_transfer_active", False):
+            messagebox.showwarning(APP_NAME, "资料正在传输，请等待完成后再上锁。")
+            return False
         if getattr(self, "_open_in_progress", False):
             messagebox.showwarning(APP_NAME, "文件正在打开，请等待完成后再上锁。")
             return False
@@ -3074,12 +3254,15 @@ class VaultApp:
         return True
 
     def auto_lock_tick(self) -> None:
-        if self.session and (time.time() - self.last_activity) * 1000 > AUTO_LOCK_MS:
+        if self.session and not self._transfer_active and not self.root.grab_current() and (time.time() - self.last_activity) * 1000 > AUTO_LOCK_MS:
             if self.lock_now():
                 messagebox.showinfo(APP_NAME, "长时间无操作，保险柜已自动上锁。")
         self.root.after(15000, self.auto_lock_tick)
 
     def close_app(self) -> None:
+        if getattr(self, "_transfer_active", False):
+            messagebox.showwarning(APP_NAME, "资料正在传输，请等待完成后再退出。")
+            return
         if getattr(self, "_open_in_progress", False):
             messagebox.showwarning(APP_NAME, "文件正在打开，请等待完成后再关闭保险柜。")
             return
@@ -3098,4 +3281,7 @@ class VaultApp:
 
 
 if __name__ == "__main__":
-    VaultApp().run()
+    try:
+        vault_instance.run_single_instance(ROOT_DIR, VaultApp)
+    except (OSError, ValueError) as exc:
+        messagebox.showerror(APP_NAME, f"无法打开保险柜。请检查数据目录和读写权限。\n{exc}")

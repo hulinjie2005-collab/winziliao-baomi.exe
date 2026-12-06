@@ -18,7 +18,7 @@ Push-Location -LiteralPath $PSScriptRoot
 try {
   & $python -c "import sys; from xiaohu_vault import vault_emblem; vault_emblem(256,'dark').save(sys.argv[1],format='ICO')" $icon
   if ($LASTEXITCODE -ne 0) { throw "Could not generate application icon" }
-  & $python -m PyInstaller --noconfirm --onefile --windowed --name $name --icon $icon --distpath $dist --workpath (Join-Path $artifacts "work") --specpath $artifacts $script
+  & $python -m PyInstaller --noconfirm --onefile --windowed --name $name --icon $icon --version-file (Join-Path $PSScriptRoot "windows-version.txt") --distpath $dist --workpath (Join-Path $artifacts "work") --specpath $artifacts $script
   if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
   $null = New-Item -ItemType Directory -Path $release -Force
   $releaseExe = Join-Path $release ($name + ".exe")
